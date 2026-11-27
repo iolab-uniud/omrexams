@@ -57,41 +57,36 @@ class Correct:
         with TinyDB(f"{self.data_filename}.tmp") as db:
             if 'correction' in db.tables():
                 db.drop_table('correction')
-        self.tasks_queue = mp.JoinableQueue()
-        self.watch_queue = mp.Queue()
-        self.results_mutex = mp.RLock()
-        self.task_done = mp.Condition(self.results_mutex)
-        self.results = mp.Value('i', 0, lock=self.results_mutex)
-        files = 0
-        for f in sorted(glob.glob(os.path.join(self.sorted, '*.png'))):
-            self.tasks_queue.put(f)
-            files += 1
+        filenames = sorted(glob.glob(os.path.join(self.sorted, '*.png')))
+        files = len(filenames)
+        watch = set()
+        from copy import copy
+        worker = copy(self)
+        worker.progress_callback = None
         click.secho(f"Correcting {files} pages", fg='red', underline=True)
         with click.progressbar(length=files, label='Correcting',
                                bar_template='%(label)s |%(bar)s| %(info)s',
                                fill_char=click.style(u'█', fg='cyan'),
                                empty_char=' ', show_pos=True) as bar:
-            for _ in range(mp.cpu_count()):
-                self.tasks_queue.put(None)
-            pool = mp.Pool(mp.cpu_count(), self.worker_main)
-            pool.close()
-            prev = 0
-            while not self.tasks_queue.empty():
-                self.results_mutex.acquire()
-                self.task_done.wait_for(lambda: prev <= self.results.value)
-                bar.update(self.results.value - prev)
-                if self.progress_callback:
-                    self.progress_callback(self.results.value, files, 'Correcting')
-                prev = self.results.value
-                self.results_mutex.release()
+            with mp.get_context("spawn").Pool(min(2, mp.cpu_count())) as pool:
+                for index, (filename, answers, flags) in enumerate(
+                    pool.imap_unordered(worker.correct_page, filenames), 1
+                ):
+                    watch.update(flags)
+                    if answers is not None:
+                        detected_answers, correct_answers, doubtful, question_range = answers
+                        student, page = os.path.splitext(os.path.basename(filename))[0].rsplit("-", 1)
+                        self.append_correction(
+                            student, page, list(map(list, detected_answers)),
+                            list(map(list, correct_answers)), doubtful, question_range,
+                        )
+                    bar.update(1)
+                    if self.progress_callback:
+                        self.progress_callback(index, files, 'Correcting')
         click.secho('Correction finished', fg='red', underline=True)
-        delete_default = True
-        watch = set()
-        if not self.watch_queue.empty():
+        delete_default = not watch
+        if watch:
             click.secho('Some exams deserve attention because of highly incoherent detection:', fg='red', blink=True)
-            while not self.watch_queue.empty():
-                watch.add(self.watch_queue.get())
-            delete_default = False
             for w in watch:
                 filename = os.path.basename(w[0])
                 filename = os.path.join('tmp', ".".join(filename.split(".")[:-1]) + ".jpg")
@@ -107,13 +102,15 @@ class Correct:
                                bar_template='%(label)s |%(bar)s| %(info)s',
                                fill_char=click.style(u'█', fg='cyan'),
                                empty_char=' ', show_pos=True) as bar:
-            for i, filename in enumerate(files):
+            for i, filename in enumerate(files if self.corrected != os.devnull else []):
                 with io.BytesIO() as f:
                     f.write(img2pdf.convert(filename))
                     f.seek(0)
-                    student_id = os.path.basename(filename).split("-")[0]
+                    stem = os.path.splitext(os.path.basename(filename))[0]
+                    is_wide = stem.endswith("_wide")
+                    student_id, _ = stem.removesuffix("_wide").rsplit("-", 1)
 
-                    if "_wide.jpg" in filename:
+                    if is_wide:
                         if student_id not in student_pages:
                             student_pages[student_id] = []
                         student_pages[student_id].append(i + 1)  # 1-indexed pages for react-pdf
@@ -127,13 +124,14 @@ class Correct:
                 if self.progress_callback:
                     self.progress_callback(i + 1, len(files), "Merging corrections")
         click.secho("Writing pdf file", fg="green")
-        with open(self.corrected, 'wb') as f:
-            output_pdf.write(f)
-        json_dir = os.path.join(os.path.dirname(self.corrected), "sidecar")
-        os.makedirs(json_dir, exist_ok=True)
-        json_path = os.path.join(json_dir, os.path.basename(self.corrected) + '.json')
-        with open(json_path, 'w') as f:
-            json.dump(student_pages, f)
+        if self.corrected != os.devnull:
+            with open(self.corrected, 'wb') as f:
+                output_pdf.write(f)
+            json_dir = os.path.join(os.path.dirname(self.corrected), "sidecar")
+            os.makedirs(json_dir, exist_ok=True)
+            json_path = os.path.join(json_dir, os.path.basename(self.corrected) + '.json')
+            with open(json_path, 'w') as f:
+                json.dump({"version": 2, "mapping": student_pages}, f)
 
         # TODO: seems not to work, to be tested (the pages with images are rendered as blank files)
         # Marking collected pdf with the student_id
@@ -143,7 +141,7 @@ class Correct:
         #     if len(files) != len(input_pdf.pages):
         #         raise RuntimeError("The collected pdf file seems not to contain all the pages")
         #     for i, filename in enumerate(files):
-        #         student_id = os.path.basename(filename).split("-")[0]
+        #         student_id = os.path.splitext(os.path.basename(filename))[0].rsplit("-", 1)[0]
         #         output_pdf.append(input_pdf.pages[i])
         #         output_pdf.addBookmark(student_id, i)
         # with open(self.corrected, 'wb') as f:
@@ -166,21 +164,20 @@ class Correct:
         data = {}
         with TinyDB(f"{self.data_filename}.tmp") as db1, TinyDB(self.data_filename) as db2:
             table = db1.table('correction')
+            manual = db2.table('inspection_answers')
             students = set()
             for item in table.all():
                 students.add(item['student_id'])
+            students.update(item['student_id'] for item in manual.all())
             Correction = Query()
             for student in students:
-                data[student] = { 'correct_answers': [], 'given_answers': [], 'doubtful': [] }
+                exam = db2.table('exams').get(Correction.student_id.test(lambda value: str(value) == student))
+                if exam is None:
+                    raise ValueError(f"Matricola assente dal database: {student}")
                 results = table.search(Correction.student_id == student)
-                results = sorted(results, key=lambda r: int(r['page']))
-                for page in results:
-                    data[student]['correct_answers'] += list(map(list, page['correct_answers']))
-                    data[student]['given_answers'] += list(map(list, page['detected_answers']))
-                    if 'doubtful' in page:
-                        data[student]['doubtful'] += page['doubtful']
-                    else:
-                        data[student]['doubtful'] += [False] * len(page['detected_answers'])
+                data[student] = self.merge_page_answers(
+                    exam, results, manual.search(Correction.student_id == student)
+                )
             if 'correction' in db2.tables():
                 db2.drop_table('correction')
             table = db2.table('correction')
@@ -200,6 +197,8 @@ class Correct:
                 elif data is None:
                     continue
                 for i, q in enumerate(exam['questions']):
+                    if i + 1 in data['unread_questions']:
+                        continue
                     question = statistics.get((Statistics.question_file == q[0]) & (Statistics.index == q[1]))
                     try:
                         given_answer = decode_answers(data['given_answers'][i], q[3])
@@ -237,29 +236,14 @@ class Correct:
         os.remove(f"{self.data_filename}.tmp")
 
 
-    def worker_main(self):
-        while True:
-            filename = self.tasks_queue.get()
-            if filename is None:
-                break
-            try:
-                detected_answers, correct_answers, doubtful = self.process(filename)
-                if correct_answers: # probably no question in current file
-                    *student, page = ".".join(os.path.basename(filename).split(".")[:-1]).split("-")
-                    # this is due to old-style matriculation numbers
-                    student = "-".join(student)
-                    self.results_mutex.acquire()
-                    self.append_correction(student, page, list(map(list, detected_answers)), list(map(list, correct_answers)), doubtful)
-                    self.results_mutex.release()
-            except Exception as e:
-                click.secho(f"\nIn file {filename}\n" + str(e), fg="yellow")
-                self.watch_queue.put((filename, -1))
-            finally:
-                self.results_mutex.acquire()
-                self.results.value += 1
-                self.task_done.notify()
-                self.results_mutex.release()
-                self.tasks_queue.task_done()
+    def correct_page(self, filename):
+        self.watch_flags = []
+        try:
+            answers = self.process(filename)
+            return filename, answers if answers[1] else None, self.watch_flags
+        except Exception as e:
+            click.secho(f"\nIn file {filename}\n" + str(e), fg="yellow")
+            return filename, None, [(filename, -1)]
 
     def process(self, filename):
         offset = 5
@@ -293,8 +277,8 @@ class Correct:
                 if len(exam) > 0:
                     page_answers = exam[0]['answers'][metadata['range'][0] - 1:metadata['range'][1]]
         # contour detection
-        correction = [None] * 4
-        masks = [None] * 4
+        correction = [None] * 5
+        masks = [None] * 5
         try:
             binary, circles, empty_circles = Correct.detect_circles_edges(roi, metadata)
             # process result
@@ -323,6 +307,13 @@ class Correct:
             correction[3], masks[3] = Correct.process_circles(roi, binary, circles, empty_circles, metadata, page_answers)
         except Exception as e:
             click.secho(f"Failed Hough for {filename}", fg="yellow")
+            click.echo(f"{e}")
+        # template matching
+        try:
+            binary, circles, empty_circles = Correct.detect_circles_template_matching(roi, metadata)
+            correction[4], masks[4] = Correct.process_circles(roi, binary, circles, empty_circles, metadata, page_answers)
+        except Exception as e:
+            click.secho(f"\nFailed Template Matching for {filename}", fg="yellow")
             click.echo(f"{e}")
 #            click.echo(f"{traceback.format_exc()}")
 
@@ -375,14 +366,18 @@ class Correct:
              image = Correct.add_superimposed(image, masks[2], roi, p0, p1, 'Laplacian')
         if masks[3] is not None:
              image = Correct.add_superimposed(image, masks[3], roi, p0, p1, 'Hough')
+        if masks[4] is not None:
+             image = Correct.add_superimposed(image, masks[4], roi, p0, p1, 'Template')
 
         # Written given and correct answers removed as per request
         self.write(filename, image, is_wide=True)
 
-        return majority, correct, doubtful
+        return majority, correct, doubtful, metadata['range']
 
     def majority_correction(self, filename, correction):
         correction = list(filter(lambda c: c is not None, correction))
+        if not correction:
+            raise RuntimeError(f"No circle detection algorithm succeeded for {filename}")
         correct_answers = list(map(lambda c: c[1], correction[0]))
 
         majority = []
@@ -393,7 +388,7 @@ class Correct:
 
         for i in range(span):
             avg_areas = {}
-            for opt in "ABCDE":
+            for opt in "ABCDEFGHIJ":
                 total = 0.0
                 count = 0
                 for c in correction:
@@ -414,10 +409,10 @@ class Correct:
                     counter[a] += 1
             tmp = []
             for a in counter:
-                if counter[a] >= num_algos / 2:
+                if counter[a] > num_algos / 2:
                     tmp.append(a)
             if all(c1[i][0] != c2[i][0] for c1, c2 in combinations(correction, 2)):
-                self.watch_queue.put((filename, i))
+                self.watch_flags.append((filename, i))
                 doubtful.append(True)
             else:
                 doubtful.append(False)
@@ -450,10 +445,11 @@ class Correct:
         for i in range(num_questions):
             counts = stats[i]
 
-            # Show at least up to D, if there is E it is added
+            # Show at least up to D, adding higher options when present.
             max_opt = 'D'
-            if 'E' in correct_ans[i] or 'E' in majority[i] or counts.get('E', 0.0) > 0.0:
-                max_opt = 'E'
+            for option in "EFGHIJ":
+                if option in correct_ans[i] or option in majority[i] or counts.get(option, 0.0) > 0.0:
+                    max_opt = option
 
             options_to_show = [chr(c) for c in range(ord('A'), ord(max_opt) + 1)]
 
@@ -532,12 +528,45 @@ class Correct:
         cv2.imwrite(filename, image, [cv2.IMWRITE_JPEG_QUALITY, self.compression])
 
 
-    def append_correction(self, student, page, detected_answers, correct_answers, doubtful):
+    @staticmethod
+    def merge_page_answers(exam, automatic, manual):
+        size = len(exam['questions'])
+        correct = [list(question[2]) for question in exam['questions']]
+        given = [[] for _ in range(size)]
+        doubtful = [False] * size
+        remaining = set(range(1, size + 1))
+        for page in automatic:
+            start, end = page['range']
+            if not (1 <= start <= end <= size and end - start + 1 == len(page['detected_answers'])):
+                raise ValueError(f"Intervallo di domande non valido nella pagina {page['page']}.")
+            for offset, index in enumerate(range(start, end + 1)):
+                if index not in remaining:
+                    raise ValueError(f"Domanda {index} rilevata in più di una pagina.")
+                correct[index - 1] = page['correct_answers'][offset]
+                given[index - 1] = page['detected_answers'][offset]
+                doubtful[index - 1] = page['doubtful'][offset]
+                remaining.remove(index)
+        overridden = set()
+        for page in manual:
+            for question, answer in page['answers'].items():
+                index = int(question)
+                if not 1 <= index <= size or index in overridden:
+                    raise ValueError(f"Imputazione manuale sovrapposta o non valida per la domanda {index}.")
+                given[index - 1] = list(answer)
+                doubtful[index - 1] = False
+                remaining.discard(index)
+                overridden.add(index)
+        return dict(correct_answers=correct, given_answers=given, doubtful=doubtful,
+                    unread_questions=sorted(remaining),
+                    inspection_revisions=[page['revision'] for page in manual])
+
+    def append_correction(self, student, page, detected_answers, correct_answers, doubtful, question_range):
         with TinyDB(f"{self.data_filename}.tmp") as db:
             table = db.table('correction')
             data = {
                 "student_id": student,
                 "page": page,
+                "range": question_range,
                 "detected_answers": detected_answers,
                 "correct_answers": correct_answers,
                 "doubtful": doubtful
@@ -622,6 +651,8 @@ class Correct:
         mask = np.ones((*roi.shape[:2], 3), np.uint8) * 255
         # identify the reference_circles first, assuming the leftmost/topmost is the reference one
         circles = sorted(circles)
+        if not circles:
+            raise ValueError("No filled or reference circles detected")
         pivot = circles[0]
         # the reference circles are those whose center is almost in the same column as the pivot
         reference_circles = [c for c in circles if abs(c[0] - pivot[0]) <= pivot[2]]
@@ -788,6 +819,55 @@ class Correct:
         return binary, circles, []
 
     @staticmethod
+    def detect_circles_template_matching(roi, metadata):
+        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY) if len(roi.shape) > 2 else roi
+        bubble_radius = float(np.max(np.dot(metadata['bsize'], metadata['scaling']) / 2.0))
+        if not math.isfinite(bubble_radius) or bubble_radius < 2:
+            raise ValueError(f"Invalid nominal bubble radius: {bubble_radius}")
+
+        radius = int(round(bubble_radius))
+        margin = max(2, int(round(radius * 0.5)))
+        template_size = 2 * (radius + margin) + 1
+        center = (template_size // 2, template_size // 2)
+        circle_radius = max(1, int(round(radius * 0.9)))
+        thickness = max(1, int(round(radius * 0.18)))
+
+        empty_template = np.full((template_size, template_size), 255, dtype=np.uint8)
+        cv2.circle(empty_template, center, circle_radius, 0, thickness, cv2.LINE_AA)
+
+        filled_template = np.full((template_size, template_size), 255, dtype=np.uint8)
+        cv2.circle(filled_template, center, circle_radius, 0, -1, cv2.LINE_AA)
+        cv2.circle(filled_template, center, circle_radius, 0, thickness, cv2.LINE_AA)
+
+        binary = cv2.adaptiveThreshold(
+            gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 11, 2
+        )
+        binary += cv2.threshold(gray, 127, 255, cv2.THRESH_BINARY_INV)[1]
+        if gray.shape[0] < template_size or gray.shape[1] < template_size:
+            return binary, [], []
+
+        empty_scores = cv2.matchTemplate(gray, empty_template, cv2.TM_CCOEFF_NORMED)
+        filled_scores = cv2.matchTemplate(gray, filled_template, cv2.TM_CCOEFF_NORMED)
+        empty_scores = np.nan_to_num(empty_scores, nan=-1.0)
+        filled_scores = np.nan_to_num(filled_scores, nan=-1.0)
+        scores = np.maximum(empty_scores, filled_scores)
+        peaks = peak_local_max(
+            scores,
+            min_distance=max(1, int(round(2 * bubble_radius))),
+            threshold_abs=0.35,
+            exclude_border=False,
+        )
+
+        circles, empty_circles = [], []
+        for y, x in peaks:
+            if filled_scores[y, x] >= empty_scores[y, x]:
+                circles.append((int(x + center[0]), int(y + center[1]), radius))
+            else:
+                empty_circles.append((int(x + center[0]), int(y + center[1]), radius))
+
+        return binary, circles, empty_circles
+
+    @staticmethod
     def detect_circles_laplacian(roi, metadata):
         def round_up_to_odd(f):
             return math.ceil(f) // 2 * 2 + 1
@@ -881,12 +961,14 @@ class Correct:
             maxRadius=max_radius
         )
 
-        candidates = list(map(tuple, np.round(candidates[0, :]).astype("int")))
-
         binary = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
                                     cv2.THRESH_BINARY_INV, 11, 2)
         binary += cv2.threshold(gray, 127, 255, cv2.THRESH_BINARY_INV)[1]
 
+        if candidates is None:
+            return binary, [], []
+
+        candidates = list(map(tuple, np.round(candidates[0, :]).astype("int")))
 
         bubble_area = bubble_radius * bubble_radius * math.pi
         circles, empty_circles = [], []

@@ -101,7 +101,7 @@ def cli(ctx, debug):
     default=lambda: dt.now().strftime("%Y-%m-%d"))
 @click.option('--seed', '-r', type=int, default=None, help='Override the configuration seed (default: 42).')
 @click.option('--additional', '-a', type=int, required=False, default=0, help='Number of additional exam sheets')
-@click.option('--paper', '-p', type=click.Choice(['A4', 'A3'], case_sensitive=False), default='A4', required=False)
+@click.option('--paper', '-p', type=click.Choice(['AUTO', 'A4', 'A3'], case_sensitive=False), default='AUTO', required=False)
 @click.option('--folded/--no-folded', is_flag=True, default=None, help='State whether the exam sheets are folded (only for A3 paper)')
 @click.option('--rotated/--no-rotated', is_flag=True, default=None, help='State whether the exam folded sheets are alternatively rotated (only for A3 paper)')
 @click.option('--split', type=int, help='Divide the output into multiple files by splitting', required=False)

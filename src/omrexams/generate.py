@@ -216,14 +216,15 @@ class Generate:
             raise ValueError("L'indice finale deve essere maggiore o uguale a quello iniziale")
         return start - 1, end
 
-    def _load_question_entries(self, filename, rule=None, open_questions=False):
+    @staticmethod
+    def _load_question_entries(filename, rule=None, open_questions=False):
         with open(filename, 'r', encoding='utf-8') as f:
             questions = [
                 question
                 for question in QUESTION_MARKER_RE.split(f.read())
                 if question.strip() and not TITLE_RE.match(question)
             ]
-        range_start, range_end = self._question_range_bounds(len(questions), rule)
+        range_start, range_end = Generate._question_range_bounds(len(questions), rule)
         entries = []
         type_index = 0
         for index, question in enumerate(questions):
@@ -619,31 +620,43 @@ class Generate:
             for f in opened_files:
                 f.close()
 
+    @staticmethod
+    def group_question_variants(entries, source_filename):
+        candidates = list(entries)
+        while candidates:
+            question = candidates.pop()
+            group = [question]
+            head = QUESTION_RE.search(question[0])
+            if not head:
+                raise ValueError(f"Intestazione della domanda non valida in {source_filename}")
+            title = head.group(1).strip().lower()
+            tag = head.group(2).strip() if head.group(2) else None
+            j = 0
+            while j < len(candidates):
+                other = QUESTION_RE.search(candidates[j][0])
+                if not other:
+                    raise ValueError(f"Intestazione della domanda non valida in {source_filename}")
+                other_tag = other.group(2).strip() if other.group(2) else None
+                if title == other.group(1).strip().lower() or (tag is not None and tag == other_tag):
+                    group.append(candidates.pop(j))
+                else:
+                    j += 1
+            yield group
+
+    @staticmethod
+    def question_variant_groups(filename):
+        entries = Generate._load_question_entries(filename)
+        return list(Generate.group_question_variants(entries, filename))
+
     def draw_questions(self, Q):
         questions = []
         for filename, topic in Q:
             source_filename = topic.get('filename', filename)
             candidate_questions = list((q, i) for i, q in enumerate(topic['content']))
-            current_questions = []
-            while candidate_questions:
-                t = candidate_questions.pop()
-                topic_mutually_exclusive = [t]
-                q = re.search(QUESTION_RE, t[0])
-                if not q:
-                    raise RuntimeError(f"Apparently, question \"{t[0]}\" in filename {source_filename} has no text")
-                q_id = q.group(2).strip() if q.group(2) else None
-                q = q.group(1).strip().lower()
-                j = 0
-                while j < len(candidate_questions):
-                    cq = re.search(QUESTION_RE, candidate_questions[j][0])
-                    if not cq:
-                        raise RuntimeError(f"Apparently, question \"{topic['content'][j]}\" in filename {source_filename} has no text")
-                    cq_id = cq.group(2).strip() if cq.group(2) else None
-                    if q == cq.group(1).strip().lower() or (q_id is not None and  q_id == cq_id):
-                        topic_mutually_exclusive.append(candidate_questions.pop(j))
-                    else:
-                        j = j + 1
-                current_questions += random.sample(topic_mutually_exclusive, 1)
+            current_questions = [
+                random.sample(group, 1)[0]
+                for group in self.group_question_variants(candidate_questions, source_filename)
+            ]
             sample = random.sample(list(range(len(current_questions))), min(topic['draw'], len(current_questions)))
             questions += list(map(
                 lambda index: (

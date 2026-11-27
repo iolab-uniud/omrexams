@@ -10,6 +10,10 @@ import click
 
 logger = logging.getLogger("omrexams")
 
+class A3PaperDetectedError(RuntimeError):
+    def __init__(self, message="Rilevati 4 QR code nella stessa pagina: probabilmente il PDF è in formato A3. Seleziona A3 nel formato carta e riavvia lo smistamento."):
+        super().__init__(message)
+
 TOP_LEFT_REGEX = r'^(?P<id>(?:[\d-]|\{-\})+),(?P<sequence>.+)$'
 BOTTOM_RIGHT_REGEX = r'^\((?P<x0>\d+),\s*(?P<y0>\d+)\)-\((?P<x1>\d+),\s*(?P<y1>\d+)\)/\((?P<qrwidth>\d+),\s*(?P<qrheight>\d+)\)/(?P<bsize>\d+(?:\.\d+)?),\s*(?P<page>\d+)(?:,(?P<start>\d+)-(?P<end>\d+))?$'
 
@@ -128,8 +132,7 @@ def decode(image, highlight=False, offset=5):
         if qrcodes.shape[0] < 2:
             raise RuntimeError(f"Each page should have at least two qrcodes, found {len(qrcodes)}")
         if qrcodes.shape[0] == 4:
-            click.secho("Found 4 qrcodes in page, probably it is an A3 printed exam, therefore you should use --paper a3 in sorting", color="red")
-            raise RuntimeError("Found 4 qrcodes, probably you should use --paper a3 in sorting")
+            raise A3PaperDetectedError()
         if qrcodes.shape[0] > 2:
             raise RuntimeError(f"Found more than two qrcodes {len(qrcodes)}")
 
@@ -210,8 +213,7 @@ def decode(image, highlight=False, offset=5):
         if len(qrcodes) < 2:
             raise RuntimeError(f"Each page should have at least two qrcodes, found {len(qrcodes)}")
         if len(qrcodes) == 4:
-            click.secho("Found 4 qrcodes in page, probably it is an A3 printed exam, therefore you should use --paper a3 in sorting", color="red")
-            raise RuntimeError("Found 4 qrcodes, probably you should use --paper a3 in sorting")
+            raise A3PaperDetectedError()
         if len(qrcodes) > 2:
             raise RuntimeError(f"Found more than two qrcodes {qrcodes}")
         qrcodes.sort(key=lambda b: b.rect[0])
@@ -226,8 +228,7 @@ def decode(image, highlight=False, offset=5):
         if len(qrcodes) < 2:
             raise RuntimeError(f"Each page should have at least two qrcodes, found {len(qrcodes)}")
         if len(qrcodes) == 4:
-            click.secho("Found 4 qrcodes in page, probably it is an A3 printed exam, therefore you should use --paper a3 in sorting", color="red")
-            raise RuntimeError("Found 4 qrcodes, probably you should use --paper a3 in sorting")
+            raise A3PaperDetectedError()
         if len(qrcodes) > 2:
             raise RuntimeError(f"Found more than two qrcodes {qrcodes}")
 
@@ -278,8 +279,7 @@ def decode(image, highlight=False, offset=5):
         if len(qrcodes) < 2:
             raise RuntimeError(f"Each page should have at least two qrcodes, found {len(qrcodes)}")
         if len(qrcodes) == 4:
-            click.secho("Found 4 qrcodes in page, probably it is an A3 printed exam, therefore you should use --paper a3 in sorting", color="red")
-            raise RuntimeError("Found 4 qrcodes, probably you should use --paper a3 in sorting")
+            raise A3PaperDetectedError()
         if len(qrcodes) > 2:
             raise RuntimeError(f"Found more than two qrcodes {qrcodes}")
 
@@ -324,12 +324,16 @@ def decode(image, highlight=False, offset=5):
         logger.debug("Trying zxingcpp for QR code decoding")
         try:
             return zxing_decode(image, highlight, offset)
+        except A3PaperDetectedError:
+            raise
         except:
             pass
     if 'pyzbar' in available_libraries:
         logger.debug("Trying pyzbar for QR code decoding")
         try:
             return pyzbar_decode(image, highlight, offset)
+        except A3PaperDetectedError:
+            raise
         except:
             pass
     # FALLBACK to opencv
@@ -337,6 +341,8 @@ def decode(image, highlight=False, offset=5):
     try:
         logger.debug("Trying OpenCV for QR code decoding")
         return opencv_decode(image, highlight, offset)
+    except A3PaperDetectedError:
+        raise
     except:
         pass
     # FALLBACK with preprocessing
@@ -345,12 +351,16 @@ def decode(image, highlight=False, offset=5):
         logger.debug("Trying zxingcpp with preprocessing for QR code decoding")
         try:
             return zxing_decode(prepared_img, highlight, offset)
+        except A3PaperDetectedError:
+            raise
         except:
             pass
     if 'pyzbar' in available_libraries:
         logger.debug("Trying pyzbar with preprocessing for QR code decoding")
         try:
             return pyzbar_decode(prepared_img, highlight, offset)
+        except A3PaperDetectedError:
+            raise
         except:
             pass
     logger.debug("Trying OpenCV with preprocessing for QR code decoding")

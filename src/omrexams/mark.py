@@ -47,7 +47,17 @@ class Mark:
         with TinyDB(self.datafile) as db:
             df = pd.DataFrame()
             Exam = Query()
-            for exam in db.table('correction').all():
+            corrections = db.table('correction')
+            for entry in db.table('inspection_answers').all():
+                correction = corrections.get(Exam.student_id == entry['student_id'])
+                if not correction or entry['revision'] not in correction.get('inspection_revisions', []):
+                    raise ValueError("Sono presenti imputazioni manuali non ancora integrate. Rilanciare la correzione automatica.")
+            for exam in corrections.all():
+                if exam.get('unread_questions'):
+                    raise ValueError(
+                        f"Matricola {exam['student_id']}: domande non acquisite "
+                        f"{', '.join(map(str, exam['unread_questions']))}. Completare la revisione prima di valutare."
+                    )
                 e = db.table('exams').get(Exam.student_id == exam['student_id'])
                 if e is None:
                     click.secho(f"Student {exam['student_id']} not present in the exams table", fg="yellow")
